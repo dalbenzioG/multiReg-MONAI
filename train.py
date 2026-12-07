@@ -6,6 +6,10 @@
 
 Defaults follow the official ProMA-Net code (lr 1e-4, image-loss weight 0.5, smoothness 0.3 with the
 VoxelMorph gradient penalty, Dice 1.0, 128^3 input, batch size 1) with the MSPN-MIND loss switched on.
+
+GradICON (``--gradicon-weight LAMBDA``, as in uniGradICON): the network also registers fixed -> moving,
+the image, Dice and smoothness terms become the mean of both directions, and LAMBDA times the
+gradient inverse-consistency loss is added. uniGradICON uses LAMBDA = 1.5 and no smoothness term.
 """
 
 from __future__ import annotations
@@ -25,7 +29,14 @@ from monai.networks.blocks import Warp
 
 from reg import MODELS, build_model
 from reg.data import get_loader, labels_to_index
-from reg.losses import CrossModalSupConLoss, DenseCLIPLoss, MultiScaleMINDContrastiveLoss, VoxelMorphGradLoss, warp_embedding
+from reg.losses import (
+    CrossModalSupConLoss,
+    DenseCLIPLoss,
+    GradICONLoss,
+    MultiScaleMINDContrastiveLoss,
+    VoxelMorphGradLoss,
+    warp_embedding,
+)
 from reg.metrics import dice, folding_fraction, landmark_tre, voxel_spacing
 
 
@@ -39,7 +50,13 @@ def parse_args(argv=None):
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--img-size", type=int, default=128, help="pad/crop volumes to this cube (0 = keep size)")
+    p.add_argument("--spatial", choices=["padcrop", "resample"], default="padcrop",
+                   help="padcrop: keep voxel size, pad/crop around the centre; resample: resize the whole volume to --img-size")
     p.add_argument("--normalize", choices=["minmax", "none"], default="minmax")
+    p.add_argument("--moving-window", type=float, nargs=2, default=None, metavar=("LOW", "HIGH"),
+                   help="clip the moving image to this range before scaling (e.g. CT soft tissue: -160 240)")
+    p.add_argument("--val-fraction", type=float, default=0.15, help="patients held out of train/ when there is no val/ folder")
+    p.add_argument("--val-cases", nargs="*", default=None, help="explicit validation cases (overrides --val-fraction)")
     p.add_argument("--image-loss", choices=["mind", "ncc", "mi", "mse"], default="mind")
     p.add_argument("--image-weight", type=float, default=0.5)
     p.add_argument("--mind-weights", choices=["learned", "fixed"], default="learned",
@@ -48,6 +65,8 @@ def parse_args(argv=None):
     p.add_argument("--smooth-weight", type=float, default=0.3)
     p.add_argument("--dice-weight", type=float, default=1.0)
     p.add_argument("--integrate-steps", type=int, default=0, help=">0: diffeomorphic (scaling and squaring)")
+    p.add_argument("--gradicon-weight", type=float, default=0.0,
+                   help="lambda of the GradICON loss (uniGradICON: 1.5); >0 also trains the reverse direction")
     # CLIP-style feature losses (clipreg only)
     p.add_argument("--clip-weight", type=float, default=0.1)
     p.add_argument("--clip-warmup-epochs", type=int, default=50,
@@ -87,7 +106,7 @@ def validate(model, loader, device, warp):
     dices, tres, folds = [], [], []
     for batch in loader:
         mov, fix = batch["moving"].to(device), batch["fixed"].to(device)
-        ml, fl = batch["moving_label"].to(device), batch["fixed_label"].to(device)
+        ml, fl = batch["moving_label"].to(device).float(), batch["fixed_label"].to(device).float()
         _, ddf = model(mov, fix)
         wl = warp(ml, ddf)
         for i in range(mov.shape[0]):
@@ -113,8 +132,11 @@ def main(argv=None):
     device = torch.device(args.device)
 
     size = args.img_size or None
-    train_loader = get_loader(args.data_dir, "train", size, args.normalize, args.batch_size, True, args.num_workers, args.cache_rate)
-    val_loader = get_loader(args.data_dir, "val", size, args.normalize, 1, False, args.num_workers, args.cache_rate)
+    data_kw = dict(spatial=args.spatial, moving_window=args.moving_window, val_fraction=args.val_fraction,
+                   val_cases=args.val_cases, seed=args.seed)
+    train_loader = get_loader(args.data_dir, "train", size, args.normalize, args.batch_size, True, args.num_workers, args.cache_rate, **data_kw)
+    val_loader = get_loader(args.data_dir, "val", size, args.normalize, 1, False, args.num_workers, args.cache_rate, **data_kw)
+    print("validation cases:", [d["case"] for d in val_loader.dataset.data])
 
     model = build_model(args.model, args.integrate_steps, args.use_checkpoint).to(device)
     img_loss_mod, image_loss = make_image_loss(args)
@@ -123,6 +145,7 @@ def main(argv=None):
     dice_loss = DiceLoss(smooth_nr=1e-5, smooth_dr=1e-5)
     warp = Warp("bilinear", "zeros")
     clip_loss, supcon = DenseCLIPLoss(args.clip_samples, args.clip_temperature), CrossModalSupConLoss()
+    gradicon = GradICONLoss() if args.gradicon_weight > 0 else None
     params = list(model.parameters()) + [p for p in img_loss_mod.parameters() if p.requires_grad]
     opt = torch.optim.Adam(params, lr=args.lr)
     scaler = torch.amp.GradScaler("cuda", enabled=args.amp and device.type == "cuda")
@@ -142,11 +165,11 @@ def main(argv=None):
     log = open(log_path, "a", newline="")
     writer = csv.writer(log)
     if new_log:
-        writer.writerow(["epoch", "loss", "image", "smooth", "dice_loss", "feature", "val_dice", "val_tre_mm", "val_fold_frac", "sec"])
+        writer.writerow(["epoch", "loss", "image", "smooth", "dice_loss", "feature", "gradicon", "val_dice", "val_tre_mm", "val_fold_frac", "sec"])
 
     for epoch in range(start, args.epochs):
         t0 = time.time()
-        sums = np.zeros(5)
+        sums = np.zeros(6)
         n = 0
         mix = min(1.0, epoch / max(1, args.clip_warmup_epochs))  # 0 = all SupCon, 1 = all CLIP
         it = iter(train_loader)
@@ -157,17 +180,27 @@ def main(argv=None):
             except StopIteration:
                 it = iter(train_loader); batch = next(it)
             mov, fix = batch["moving"].to(device), batch["fixed"].to(device)
-            ml, fl = batch["moving_label"].to(device), batch["fixed_label"].to(device)
+            ml, fl = batch["moving_label"].to(device).float(), batch["fixed_label"].to(device).float()
             with torch.autocast(device.type, enabled=args.amp and device.type == "cuda"):
                 if args.model == "clipreg":
                     warped, ddf, aux = model(mov, fix, return_aux=True)
                 else:
                     warped, ddf = model(mov, fix)
+                if gradicon is not None:  # backward direction: register the fixed image to the moving one
+                    warped_b, ddf_b = model(fix, mov, reverse=True)[:2]
             warped, ddf = warped.float(), ddf.float()
             l_img = image_loss(fix, warped)
             l_smooth = smooth(ddf)
             l_dice = dice_loss(warp(ml[:, :1], ddf), fl[:, :1])
+            l_icon = torch.zeros((), device=device)
+            if gradicon is not None:
+                warped_b, ddf_b = warped_b.float(), ddf_b.float()
+                l_img = 0.5 * (l_img + image_loss(mov, warped_b))
+                l_smooth = 0.5 * (l_smooth + smooth(ddf_b))
+                l_dice = 0.5 * (l_dice + dice_loss(warp(fl[:, :1], ddf_b), ml[:, :1]))
+                l_icon = gradicon(ddf, ddf_b)
             loss = args.image_weight * l_img + args.smooth_weight * l_smooth + args.dice_weight * l_dice
+            loss = loss + args.gradicon_weight * l_icon
             l_feat = torch.zeros((), device=device)
             if args.model == "clipreg":
                 lab_m, lab_f = labels_to_index(ml), labels_to_index(fl)
@@ -185,11 +218,11 @@ def main(argv=None):
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
-            sums += np.array([loss.item(), l_img.item(), l_smooth.item(), l_dice.item(), l_feat.item()])
+            sums += np.array([loss.item(), l_img.item(), l_smooth.item(), l_dice.item(), l_feat.item(), l_icon.item()])
             n += 1
         sums /= max(n, 1)
         row = [epoch, *sums.round(5)]
-        msg = f"epoch {epoch + 1}/{args.epochs}  loss {sums[0]:.4f} (img {sums[1]:.4f} smooth {sums[2]:.4f} dice {sums[3]:.4f} feat {sums[4]:.4f})"
+        msg = f"epoch {epoch + 1}/{args.epochs}  loss {sums[0]:.4f} (img {sums[1]:.4f} smooth {sums[2]:.4f} dice {sums[3]:.4f} feat {sums[4]:.4f} gradicon {sums[5]:.4f})"
         if (epoch + 1) % args.val_every == 0 or epoch + 1 == args.epochs:
             v = validate(model, val_loader, device, warp)
             row += [round(v["dice"], 4), round(v["tre_mm"], 3), round(v["fold_frac"], 5)]

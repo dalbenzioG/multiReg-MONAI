@@ -7,6 +7,8 @@
 * ``DenseCLIPLoss`` - CLIP-style symmetric InfoNCE between TRUS tokens and warped-MR tokens.
 * ``CrossModalSupConLoss`` - label-supervised contrastive loss across modalities (needs no
   correspondence, so it works from the first iteration).
+* ``GradICONLoss`` - gradient inverse consistency (Tian et al., CVPR 2023), the regulariser of
+  GradICON / uniGradICON, computed exactly as uniGradICON's ``GradientICONSparse``.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from collections.abc import Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 from monai.losses import DiffusionLoss  # noqa: F401  (re-exported for convenience)
 from monai.networks.blocks import Warp
 from torch.nn.modules.loss import _Loss
@@ -27,6 +30,8 @@ __all__ = [
     "warp_embedding",
     "DenseCLIPLoss",
     "CrossModalSupConLoss",
+    "apply_ddf",
+    "GradICONLoss",
 ]
 
 
@@ -86,7 +91,7 @@ class MultiScaleMINDContrastiveLoss(_Loss):
         radius_map: Sequence[int] = (3, 2, 1),
         scale_weights: Sequence[float] | None = None,
         learnable: bool = True,
-        chunk_size: int = 1024,
+        chunk_size: int = 7,
         temperature: float = 1.0,
     ):
         super().__init__()
@@ -112,24 +117,46 @@ class MultiScaleMINDContrastiveLoss(_Loss):
         patches = x.view(b, c, nz, p, ny, p, nx, p).permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(b, nz * ny * nx, c * p**3)
         return patches, (nz, ny, nx)
 
-    def _local_loss(self, pa, pb, grid, radius):
-        pa, pb = F.normalize(pa, dim=-1), F.normalize(pb, dim=-1)
-        b, n, _ = pa.shape
-        pbt = pb.transpose(1, 2)
-        tot, cnt = 0.0, 0
-        for s in range(0, n, self.chunk):
-            pa_c = pa[:, s : s + self.chunk]
-            bc = pa_c.size(1)
-            sim = torch.einsum("bnc,bcm->bnm", pa_c, pbt)
-            gi = grid[s : s + bc]
-            keep = ((gi[:, None, :] - grid[None, :, :]).abs() <= radius).all(-1)
-            sim = sim.masked_fill(~keep[None], -1e9) / self.tau
-            lse = torch.logsumexp(sim, -1)
-            col = torch.arange(s, s + bc, device=sim.device).clamp_max(pb.size(1) - 1)
-            aligned = sim[torch.arange(b, device=sim.device)[:, None], torch.arange(bc, device=sim.device)[None, :], col[None, :]]
-            loss = -(aligned - lse)
-            tot, cnt = tot + loss.sum(), cnt + loss.numel()
-        return tot / cnt
+    def _local_loss(self, pa, pb, shape, radius):
+        """InfoNCE over the (2r+1)^3 patch neighbourhood (positive = same position).
+
+        Same value as comparing every patch with every other one and masking those farther than
+        ``radius`` (what the original does), but only the neighbours are computed, in offset chunks
+        under gradient checkpointing, so memory is O(n (2r+1)^3) instead of O(n^2).
+        """
+        b, n, c = pa.shape
+        r = radius
+        fa = F.normalize(pa, dim=-1).transpose(1, 2).reshape(b, c, *shape)
+        fb = F.pad(F.normalize(pb, dim=-1).transpose(1, 2).reshape(b, c, *shape), (r,) * 6)
+        valid = F.pad(torch.ones(1, 1, *shape, device=pa.device, dtype=torch.bool), (r,) * 6)
+        nz, ny, nx = shape
+        k = 2 * r + 1
+        zy = [(z, y) for z in range(k) for y in range(k)]
+        fa = fa.permute(0, 2, 3, 4, 1).contiguous()  # (b, nz, ny, nx, c)
+        fb = fb.permute(0, 2, 3, 1, 4).contiguous()  # (b, nz+2r, ny+2r, c, nx+2r)
+
+        def sims(fa_, fb_, offs):
+            # For a (z, y) offset, one batched matmul compares every patch row with the shifted row
+            # (nx x c @ c x (nx+2r)); the 2r+1 x-offsets are the diagonals of the result.
+            out = []
+            for z, y in offs:
+                m = fa_ @ fb_[:, z : z + nz, y : y + ny]  # (b, nz, ny, nx, nx+2r)
+                out.append(torch.stack([m.diagonal(kx, -2, -1) for kx in range(k)], 1))  # (b, k, nz, ny, nx)
+            return torch.cat(out, 1)
+
+        parts = []
+        for s in range(0, len(zy), self.chunk):
+            offs = zy[s : s + self.chunk]
+            if torch.is_grad_enabled() and (fa.requires_grad or fb.requires_grad):
+                parts.append(torch.utils.checkpoint.checkpoint(sims, fa, fb, offs, use_reentrant=False))
+            else:
+                parts.append(sims(fa, fb, offs))
+        sim = torch.cat(parts, 1)  # (b, K, nz, ny, nx), offsets in (z, y, x) order
+        offsets = [(z, y, x) for z, y in zy for x in range(k)]
+        keep = torch.stack([valid[0, 0, z : z + nz, y : y + ny, x : x + nx] for z, y, x in offsets])
+        sim = sim.masked_fill(~keep[None], -1e9) / self.tau
+        aligned = sim[:, offsets.index((r, r, r))]
+        return -(aligned - torch.logsumexp(sim, 1)).mean()
 
     def forward(self, fixed: torch.Tensor, warped: torch.Tensor) -> torch.Tensor:
         mf, mm = MINDSSC(fixed), MINDSSC(warped)
@@ -138,12 +165,7 @@ class MultiScaleMINDContrastiveLoss(_Loss):
         for p, r, w in zip(self.ps, self.radii, weights):
             pf, (nz, ny, nx) = self._unfold(mf, p)
             pm, _ = self._unfold(mm, p)
-            gz, gy, gx = torch.meshgrid(
-                torch.arange(nz, device=fixed.device), torch.arange(ny, device=fixed.device),
-                torch.arange(nx, device=fixed.device), indexing="ij",
-            )
-            grid = torch.stack([gz, gy, gx], -1).reshape(-1, 3)
-            total = total + w * self._local_loss(pf, pm, grid, r)
+            total = total + w * self._local_loss(pf, pm, (nz, ny, nx), r)
         return total
 
 
@@ -258,3 +280,60 @@ class CrossModalSupConLoss(_Loss):
         if not losses:
             return emb_fixed.sum() * 0.0
         return torch.stack(losses).mean()
+
+
+# --------------------------------------------------------------------------- GradICON
+def apply_ddf(ddf: torch.Tensor, points: torch.Tensor) -> torch.Tensor:
+    """Evaluate the map phi(x) = x + ddf(x) at arbitrary points.
+
+    ddf: (B, 3, D, H, W) in voxels, MONAI ``Warp`` convention (channel i = displacement along spatial
+    axis i; ``warped(x) = moving(x + ddf(x))``, so phi maps fixed-grid points into moving space).
+    points: (B, 3, d, h, w) in *normalised* coordinates, 0 .. 1 along each axis (icon's convention).
+    Returns phi(points) in the same normalised coordinates. Outside the volume the field is extended
+    with its border value, as icon does for vector fields.
+    """
+    n = torch.tensor([s - 1 for s in ddf.shape[2:]], device=ddf.device, dtype=ddf.dtype).view(1, 3, 1, 1, 1)
+    grid = (points * 2 - 1).permute(0, 2, 3, 4, 1).flip(-1)  # grid_sample wants (x, y, z) = (W, H, D)
+    disp = F.grid_sample(ddf / n, grid, mode="bilinear", padding_mode="border", align_corners=True)
+    return points + disp
+
+
+class GradICONLoss(_Loss):
+    """Gradient inverse-consistency loss, as in uniGradICON (``GradientICONSparse``).
+
+    For ``phi_AB`` (B grid -> A space, i.e. ``ddf_ab = model(moving=A, fixed=B)``) and ``phi_BA``,
+    penalises the squared Frobenius norm of the Jacobian of the inverse-consistency error
+    ``I - phi_AB(phi_BA(I))``, estimated by finite differences along each axis on a half-resolution,
+    randomly jittered identity grid. All coordinates are normalised to 0 .. 1 as in icon, so the
+    weight ``lambda`` has the same meaning as uniGradICON's ``lmbda``.
+
+    Args:
+        delta: finite-difference step (normalised units, icon: 1e-3).
+        noise: std of the jitter added to the identity grid, in units of 1 / size (icon: 2).
+        stride: sub-sampling of the identity grid (icon: 2, the "Sparse" in GradientICONSparse).
+    """
+
+    def __init__(self, delta: float = 1e-3, noise: float = 2.0, stride: int = 2):
+        super().__init__()
+        self.delta, self.noise, self.stride = delta, noise, stride
+
+    def forward(self, ddf_ab: torch.Tensor, ddf_ba: torch.Tensor) -> torch.Tensor:
+        ddf_ab, ddf_ba = ddf_ab.float(), ddf_ba.float()
+        b, _, *shape = ddf_ab.shape
+        axes = [torch.linspace(0, 1, s, device=ddf_ab.device) for s in shape]
+        ident = torch.stack(torch.meshgrid(*axes, indexing="ij")).unsqueeze(0).expand(b, -1, -1, -1, -1)
+        eps = ident + self.noise * torch.randn_like(ident) / shape[-1]
+        st = self.stride
+        eps = eps[:, :, ::st, ::st, ::st]
+
+        def round_trip(x):
+            return apply_ddf(ddf_ab, apply_ddf(ddf_ba, x))
+
+        err = eps - round_trip(eps)
+        loss = 0.0
+        for axis in range(3):
+            d = torch.zeros(1, 3, 1, 1, 1, device=eps.device, dtype=eps.dtype)
+            d[:, axis] = self.delta
+            err_d = eps + d - round_trip(eps + d)
+            loss = loss + torch.mean(((err - err_d) / self.delta) ** 2)
+        return loss

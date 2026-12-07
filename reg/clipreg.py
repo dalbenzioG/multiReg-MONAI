@@ -122,11 +122,16 @@ class CLIPRegNet(nn.Module):
         self.integrate = DVF2DDF(num_steps=integrate_steps) if integrate_steps > 0 else None
         self.warp = Warp(mode="bilinear", padding_mode="zeros")
 
-    def forward(self, moving: torch.Tensor, fixed: torch.Tensor, return_aux: bool = False):
-        fm = self.enc_mr(moving)  # list of 5: levels 0..4
-        fu = self.enc_us(fixed)
-        emb_m = {l: self.proj_mr[str(l)](fm[l]) for l in self.embed_levels}
-        emb_u = {l: self.proj_us[str(l)](fu[l]) for l in self.embed_levels}
+    def forward(self, moving: torch.Tensor, fixed: torch.Tensor, return_aux: bool = False, reverse: bool = False):
+        """``reverse=True``: the moving image is the second modality (US) and the fixed one the first
+        (MR/CT), e.g. the backward pass of GradICON. Each image still goes to its own modality's
+        encoder and projection head; only the roles (moving / fixed) in the decoder are swapped."""
+        enc_m, enc_f = (self.enc_us, self.enc_mr) if reverse else (self.enc_mr, self.enc_us)
+        proj_m, proj_f = (self.proj_us, self.proj_mr) if reverse else (self.proj_mr, self.proj_us)
+        fm = enc_m(moving)  # list of 5: levels 0..4
+        fu = enc_f(fixed)
+        emb_m = {l: proj_m[str(l)](fm[l]) for l in self.embed_levels}
+        emb_u = {l: proj_f[str(l)](fu[l]) for l in self.embed_levels}
 
         def skips(l):
             s = [fm[l], fu[l]]
