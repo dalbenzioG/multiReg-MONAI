@@ -182,7 +182,7 @@ def main(argv=None):
             mov, fix = batch["moving"].to(device), batch["fixed"].to(device)
             ml, fl = batch["moving_label"].to(device).float(), batch["fixed_label"].to(device).float()
             with torch.autocast(device.type, enabled=args.amp and device.type == "cuda"):
-                if args.model == "clipreg":
+                if args.model in ("clipreg", "siamese-mind"):
                     warped, ddf, aux = model(mov, fix, return_aux=True)
                 else:
                     warped, ddf = model(mov, fix)
@@ -202,7 +202,7 @@ def main(argv=None):
             loss = args.image_weight * l_img + args.smooth_weight * l_smooth + args.dice_weight * l_dice
             loss = loss + args.gradicon_weight * l_icon
             l_feat = torch.zeros((), device=device)
-            if args.model == "clipreg":
+            if args.model in ("clipreg", "siamese-mind"):
                 lab_m, lab_f = labels_to_index(ml), labels_to_index(fl)
                 for lvl in aux["emb_fixed"]:
                     ef, em = aux["emb_fixed"][lvl].float(), aux["emb_moving"][lvl].float()
