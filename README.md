@@ -48,6 +48,39 @@ Defaults follow the official code: Adam lr 1e-4, batch 1, image loss weight 0.5,
 `runs/<model>-<timestamp>/`. Useful flags: `--amp`, `--use-checkpoint` (less GPU memory),
 `--integrate-steps 7` (diffeomorphic), `--resume runs/.../last.pt`.
 
+### GradICON (as in uniGradICON)
+
+`--gradicon-weight LAMBDA` adds the gradient inverse-consistency loss of GradICON
+(Tian et al., CVPR 2023), computed exactly as uniGradICON's `GradientICONSparse`: the network also
+registers fixed → moving, and the loss penalises the Jacobian of `I − φ_AB∘φ_BA` (finite differences
+with step 1e-3 on a jittered half-resolution identity grid, coordinates normalised to [0, 1], so
+LAMBDA means the same as uniGradICON's `lmbda`; uniGradICON uses 1.5). The image, Dice and
+smoothness terms become the mean of the two directions, so their weights keep their meaning.
+uniGradICON itself uses no smoothness term: add `--smooth-weight 0` to reproduce that.
+In the backward pass `clipreg` still sends each image to its own modality's encoder
+(`model(fixed, moving, reverse=True)`); ProMA-Net's dual-stream encoder already sees both orders.
+
+### Other datasets (e.g. TRUSTED kidney CT → US)
+
+* `--spatial resample` resizes the whole volume to `--img-size` (area averaging, so landmark spheres
+  keep their centroid) instead of padding/cropping around the centre.
+* `--moving-window LOW HIGH` clips the moving image before min–max scaling (CT soft tissue: `-160 240`).
+* Without a `val/` folder, `--val-fraction` (default 0.15) of the patients in `train/` are held out
+  (cases `206L`/`206R` count as one patient); `--val-cases` names them explicitly.
+* `bash scripts/run_kidney.sh PYTHON DATA_DIR EPOCHS` trains the whole comparison.
+
+## Evaluate and compare
+
+```bash
+python evaluate.py --data-dir /path/to/data --split test --out-dir results/compare     --run "CLIP-Reg=runs/kidney/clipreg/best.pt" --run "CLIP-Reg + GradICON=runs/kidney/clipreg-gradicon/best.pt"
+```
+
+All methods (plus "Initial", no deformable registration) run on the same cases with the same
+preprocessing (checked from the checkpoints), slices and colour scales. Output: per-case CSV,
+`summary.md`, box plots, a gallery (rows = methods, columns = cases) and one figure per case with
+contours in three planes, a checkerboard, landmark errors and the deformation grid coloured by the
+Jacobian determinant.
+
 Validation reports prostate **Dice**, landmark **TRE (mm)** and the **fraction of folded voxels**
 (Jacobian determinant ≤ 0). Judge models on TRE, not just Dice: once masks guide training, a network
 can line up the outline without aligning the inside.
@@ -105,13 +138,16 @@ can be loaded if the authors release any.
 
 These are fixes; everything else is kept identical.
 
-1. **MSPN-MIND loss crash.** The original pads both ends of each axis but counts only one, so it raises an
+1. **MSPN-MIND memory.** The original compares every patch with every other patch and masks the
+   ones outside the radius (O(n²): about 25 GB at 128³). The port computes only the (2r+1)³ neighbours
+   with batched matmuls and checkpointing; value and gradient are identical (checked to 1e-18).
+2. **MSPN-MIND loss crash.** The original pads both ends of each axis but counts only one, so it raises an
    error whenever a dimension is not divisible by 3, 5 and 9, including the paper's 128³. The port pads correctly.
-2. **"Learnable" MIND scale weights.** They are never passed to the optimizer in the original, so they stay at 1/3.
+3. **"Learnable" MIND scale weights.** They are never passed to the optimizer in the original, so they stay at 1/3.
    Here they are optimised; `--mind-weights fixed` reproduces the original behaviour.
-3. **Batch size.** The original chessboard shuffle only works for batch size 1; the port supports any batch size.
-4. **Device.** The original MIND and NCC losses hard-code `.cuda()`; the port runs on any device.
-5. `--image-loss mind` in the original calls a class that doesn't exist; here `mind` is the MSPN-MIND loss.
+4. **Batch size.** The original chessboard shuffle only works for batch size 1; the port supports any batch size.
+5. **Device.** The original MIND and NCC losses hard-code `.cuda()`; the port runs on any device.
+6. `--image-loss mind` in the original calls a class that doesn't exist; here `mind` is the MSPN-MIND loss.
 
 ## Files
 
@@ -119,9 +155,9 @@ These are fixes; everything else is kept identical.
 reg/swin_dual.py    dual-stream Swin encoder + WSCMA (chessboard cross branch, gate)
 reg/promanet.py     ProMA-Net decoder and model
 reg/clipreg.py      CLIP-style network (encoders, projection heads, correlation, decoder)
-reg/losses.py       MIND-SSC, MSPN-MIND, VoxelMorph gradient, DenseCLIP, cross-modal SupCon
+reg/losses.py       MIND-SSC, MSPN-MIND, VoxelMorph gradient, DenseCLIP, cross-modal SupCon, GradICON
 reg/data.py         MONAI transforms / loaders for the folder layout above
 reg/metrics.py      Dice, landmark TRE, folding fraction
 reg/convert.py      official-checkpoint → port weight conversion
-train.py, register.py, tests/
+train.py, evaluate.py, register.py, scripts/run_kidney.sh, tests/
 ```

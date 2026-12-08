@@ -102,7 +102,10 @@ class ProMANet(nn.Module):
         self.integrate = DVF2DDF(num_steps=integrate_steps) if integrate_steps > 0 else None
         self.warp = Warp(mode="bilinear", padding_mode="zeros")
 
-    def forward(self, moving: torch.Tensor, fixed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, moving: torch.Tensor, fixed: torch.Tensor, reverse: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        """``reverse`` is accepted for a uniform interface and has no effect: the dual-stream encoder
+        already runs on both orders (MR-led and TRUS-led), so its streams follow the role
+        (leader / follower), not the modality."""
         xa0, xb0 = torch.cat([moving, fixed], 1), torch.cat([fixed, moving], 1)
         f5a, f5b = self.c2(xa0), self.c2(xb0)
         f4a, f4b = self.c1(self.avg_pool(xa0)), self.c1(self.avg_pool(xb0))
