@@ -12,6 +12,8 @@ reference row. Writes:
   boxplots.png           TRE and Dice per method
   gallery_<plane>.png    rows = methods, columns = cases: fixed image with fixed (green) and warped (red) contours
   case_<id>.png          one case, rows = methods: contours in 3 planes, checkerboard, landmarks, grid + Jacobian
+  field_<id>.png         clean view zoomed on the organ, rows = methods: fixed image, warped moving,
+                         displacement field (magnitude in mm + arrows) and Jacobian determinant
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ def parse_args(argv=None):
                    help="label channels reported separately (TRUSTED paper subset: lateral border, superior and inferior pole)")
     p.add_argument("--vis-cases", nargs="*", default=None, help="cases for the figures (default: 4 spread over the initial-TRE range)")
     p.add_argument("--gallery-plane", default="coronal", choices=list(PLANES))
+    p.add_argument("--fig-methods", nargs="*", default=None, help="methods shown in field_<case>.png (default: all)")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     # used only when no run is given (initial alignment only)
     p.add_argument("--img-size", type=int, default=128)
@@ -280,7 +283,66 @@ def main(argv=None):
         fig.tight_layout()
         fig.savefig(os.path.join(a.out_dir, f"case_{case}.png"), dpi=130)
         plt.close(fig)
+    fig_methods = [m for m in methods if m != "Initial" and (not a.fig_methods or m in a.fig_methods)]
+    for case in vis:
+        field_figure(cache[case], case, fig_methods, rows, centre(case), os.path.join(a.out_dir, f"field_{case}.png"))
     print("figures for", vis, "->", a.out_dir)
+
+
+def field_figure(cc, case, methods, rows, c, path, plane="coronal", margin=14, step=4):
+    """Zoomed coronal view per method: fixed, warped moving, displacement (mm, arrows), Jacobian."""
+    k = PLANES[plane]
+    sp = cc["spacing"]
+    lab = sl(cc["fixed_label"], k, c[k]) > 0.5
+    ys, xs = np.nonzero(lab)
+    if len(ys) == 0:
+        ys, xs = np.array([0, lab.shape[0] - 1]), np.array([0, lab.shape[1] - 1])
+    h = max(ys.max() - ys.min(), xs.max() - xs.min()) // 2 + margin
+    cy, cx = (ys.max() + ys.min()) // 2, (xs.max() + xs.min()) // 2
+    y0, y1 = max(cy - h, 0), min(cy + h, lab.shape[0])
+    x0, x1 = max(cx - h, 0), min(cx + h, lab.shape[1])
+    crop = lambda im: im[y0:y1, x0:x1]  # noqa: E731
+    mags = {m: np.sqrt(sum((cc["methods"][m]["ddf"][i] * sp[i]) ** 2 for i in range(3))) for m in methods}
+    vmax = max(float(np.percentile(crop(sl(mags[m], k, c[k])), 99)) for m in methods) or 1.0
+    n2 = cc["fixed"].shape[2]
+    cols = ["Fixed US", "Warped CT", "Displacement (mm)", "Jacobian determinant"]
+    fig, axs = plt.subplots(len(methods), 4, figsize=(12, 3.1 * len(methods)), squeeze=False)
+    for i, m in enumerate(methods):
+        mm = cc["methods"][m]
+        f2, w2 = crop(sl(cc["fixed"], k, c[k])), crop(sl(mm["warped"], k, c[k]))
+        fl2, wl2 = crop(sl(cc["fixed_label"], k, c[k])), crop(sl(mm["warped_label"], k, c[k]))
+        for j, im in enumerate((f2, w2)):
+            axs[i, j].imshow(im, cmap="gray", vmin=0, vmax=1)
+            contour(axs[i, j], fl2, "lime", 1.5)
+            contour(axs[i, j], wl2, "red", 1.5)
+        ax = axs[i, 2]
+        im = ax.imshow(crop(sl(mags[m], k, c[k])), cmap="magma", vmin=0, vmax=vmax)
+        contour(ax, fl2, "white", 0.8)
+        # in-plane arrows; display x = axis 0, display y = n2 - 1 - axis 2 (same rot90 as the images)
+        d0 = crop(sl(mm["ddf"][0], k, c[k]))
+        d2 = crop(sl(mm["ddf"][2], k, c[k]))
+        yy, xx = np.mgrid[0:d0.shape[0]:step, 0:d0.shape[1]:step]
+        ax.quiver(xx, yy, d0[::step, ::step], -d2[::step, ::step], color="cyan", angles="xy", scale_units="xy",
+                  scale=1 / 3, width=0.004, headwidth=3)
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02)
+        ax = axs[i, 3]
+        det = crop(sl(mm["det"], k, c[k]))
+        im = ax.imshow(det, cmap="RdBu_r", vmin=0.5, vmax=1.5)
+        if (det <= 0).any():
+            ax.contour(det <= 0, levels=[0.5], colors="black", linewidths=1.0)
+        contour(ax, fl2, "lime", 0.8)
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02)
+        r = next(x for x in rows if x["method"] == m and x["case"] == case)
+        axs[i, 0].set_ylabel(f"{m}\nDice {r['dice']:.3f} | TRE {r['tre_mm']:.1f} mm", fontsize=10)
+        for ax in axs[i]:
+            ax.set_xticks([]); ax.set_yticks([])
+    for j, t in enumerate(cols):
+        axs[0, j].set_title(t, fontsize=11)
+    fig.suptitle(f"Case {case}, {plane} slice: green = US kidney, red = warped CT kidney; arrows = in-plane displacement x3 "
+                 f"(exaggerated); Jacobian < 1 compresses, > 1 expands, black = folding", fontsize=9)
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
 
 
 if __name__ == "__main__":

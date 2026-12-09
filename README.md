@@ -60,6 +60,26 @@ uniGradICON itself uses no smoothness term: add `--smooth-weight 0` to reproduce
 In the backward pass `clipreg` still sends each image to its own modality's encoder
 (`model(fixed, moving, reverse=True)`); ProMA-Net's dual-stream encoder already sees both orders.
 
+### ContraReg (learned similarity, as in uniGradICON)
+
+`--contrareg-weight W` adds ContraReg (Dey et al., MICCAI 2022), ported from uniGradICON's ContraReg
+branch (`reg/contrareg.py`): the fixed image and the *warped moving* image go through two frozen,
+pretrained autoencoders (one per modality), features at 3 scales are sampled at the same positions
+(inside the fixed organ mask by default), projected by trainable per-modality MLPs and compared with
+PatchNCE. The encoders are frozen but not detached, so the loss trains the deformation. It works with
+every model. Pretrain the autoencoders first (L1 + local NCC, on the training split):
+
+```bash
+python scripts/pretrain_contrareg_ae.py --data-dir DATA --out-dir runs/contrareg_ae --moving-window -160 240
+python train.py --data-dir DATA --model promanet --contrareg-weight 0.5 --contrareg-ae runs/contrareg_ae ...
+```
+
+How it differs from `clipreg`: there the per-modality encoders are part of the network and the
+contrastive losses train *those* features (the warp is detached by default); ContraReg leaves the
+network unchanged and acts as an image similarity on the warped image.
+
+`--model siamese-mind` is CLIP-Reg with one shared encoder fed MIND-SSC descriptors.
+
 ### Other datasets (e.g. TRUSTED kidney CT → US)
 
 * `--spatial resample` resizes the whole volume to `--img-size` (area averaging, so landmark spheres
@@ -156,8 +176,9 @@ reg/swin_dual.py    dual-stream Swin encoder + WSCMA (chessboard cross branch, g
 reg/promanet.py     ProMA-Net decoder and model
 reg/clipreg.py      CLIP-style network (encoders, projection heads, correlation, decoder)
 reg/losses.py       MIND-SSC, MSPN-MIND, VoxelMorph gradient, DenseCLIP, cross-modal SupCon, GradICON
+reg/contrareg.py    ContraReg: frozen per-modality autoencoders, patch projectors, multi-scale PatchNCE
 reg/data.py         MONAI transforms / loaders for the folder layout above
 reg/metrics.py      Dice, landmark TRE, folding fraction
 reg/convert.py      official-checkpoint → port weight conversion
-train.py, evaluate.py, register.py, scripts/run_kidney.sh, tests/
+train.py, evaluate.py, register.py, scripts/run_kidney.sh, scripts/pretrain_contrareg_ae.py, tests/
 ```

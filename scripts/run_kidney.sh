@@ -11,10 +11,10 @@ shift 3 2>/dev/null || true
 NAMES=${@:-clipreg clipreg-gradicon promanet promanet-gradicon promanet-self}
 COMMON="--data-dir $DATA --spatial resample --img-size 128 --moving-window -160 240 --epochs $EPOCHS --val-every 5 --use-checkpoint --num-workers 4"
 for name in $NAMES; do
-  case $name in
-    *-gradicon) model=${name%-gradicon}; extra="--gradicon-weight 1.5" ;;
-    *) model=$name; extra="" ;;
-  esac
+  # suffixes: -contrareg adds ContraReg (weight 0.5, needs runs/contrareg_ae), -gradicon adds GradICON (lambda 1.5)
+  model=$name; extra=""
+  case $model in *-gradicon) model=${model%-gradicon}; extra="$extra --gradicon-weight 1.5" ;; esac
+  case $model in *-contrareg) model=${model%-contrareg}; extra="$extra --contrareg-weight 0.5" ;; esac
   out=runs/kidney/$name
   mkdir -p $out
   if [ -f $out/done ]; then echo "skip $name"; continue; fi

@@ -10,6 +10,10 @@ VoxelMorph gradient penalty, Dice 1.0, 128^3 input, batch size 1) with the MSPN-
 GradICON (``--gradicon-weight LAMBDA``, as in uniGradICON): the network also registers fixed -> moving,
 the image, Dice and smoothness terms become the mean of both directions, and LAMBDA times the
 gradient inverse-consistency loss is added. uniGradICON uses LAMBDA = 1.5 and no smoothness term.
+
+ContraReg (``--contrareg-weight W --contrareg-ae DIR``, as in uniGradICON's ContraReg branch): a learned
+similarity, PatchNCE between the fixed image and the warped moving image through frozen per-modality
+autoencoders (pretrain them with scripts/pretrain_contrareg_ae.py). Works with every model.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from monai.losses import DiceLoss, DiffusionLoss, GlobalMutualInformationLoss, L
 from monai.networks.blocks import Warp
 
 from reg import MODELS, build_model
+from reg.contrareg import ContraRegLoss, load_autoencoder
 from reg.data import get_loader, labels_to_index
 from reg.losses import (
     CrossModalSupConLoss,
@@ -75,6 +80,14 @@ def parse_args(argv=None):
     p.add_argument("--clip-samples", type=int, default=512)
     p.add_argument("--clip-through-flow", action="store_true",
                    help="let the CLIP loss also push the deformation (default: it only trains the encoders/heads)")
+    # ContraReg learned similarity (any model)
+    p.add_argument("--contrareg-weight", type=float, default=0.0, help="weight of the ContraReg PatchNCE loss (0 = off)")
+    p.add_argument("--contrareg-ae", default="runs/contrareg_ae", help="folder with moving_encoder.ckpt and fixed_encoder.ckpt")
+    p.add_argument("--contrareg-patches", type=int, default=512)
+    p.add_argument("--contrareg-temperature", type=float, default=0.07)
+    p.add_argument("--contrareg-bidirectional", action="store_true", help="average both NCE directions (as in the paper)")
+    p.add_argument("--contrareg-roi", choices=["fixed-mask", "none"], default="fixed-mask",
+                   help="sample positions inside the fixed organ mask (uniGradICON: contrareg_roi_patches)")
     # system
     p.add_argument("--val-every", type=int, default=5)
     p.add_argument("--amp", action="store_true")
@@ -146,7 +159,15 @@ def main(argv=None):
     warp = Warp("bilinear", "zeros")
     clip_loss, supcon = DenseCLIPLoss(args.clip_samples, args.clip_temperature), CrossModalSupConLoss()
     gradicon = GradICONLoss() if args.gradicon_weight > 0 else None
+    contrareg = None
+    if args.contrareg_weight > 0:
+        contrareg = ContraRegLoss(load_autoencoder(os.path.join(args.contrareg_ae, "moving_encoder.ckpt")),
+                                  load_autoencoder(os.path.join(args.contrareg_ae, "fixed_encoder.ckpt")),
+                                  num_patches=args.contrareg_patches, temperature=args.contrareg_temperature,
+                                  bidirectional=args.contrareg_bidirectional).to(device)
     params = list(model.parameters()) + [p for p in img_loss_mod.parameters() if p.requires_grad]
+    if contrareg is not None:
+        params += list(contrareg.projectors.parameters())
     opt = torch.optim.Adam(params, lr=args.lr)
     scaler = torch.amp.GradScaler("cuda", enabled=args.amp and device.type == "cuda")
 
@@ -156,6 +177,8 @@ def main(argv=None):
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"])
         if "image_loss" in ck:
             img_loss_mod.load_state_dict(ck["image_loss"])
+        if contrareg is not None and "contrareg" in ck:
+            contrareg.load_state_dict(ck["contrareg"])
         start, best = ck["epoch"] + 1, ck.get("best")
     print(f"{args.model}: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters, "
           f"{len(train_loader.dataset)} train / {len(val_loader.dataset)} val pairs, device {device}")
@@ -165,11 +188,11 @@ def main(argv=None):
     log = open(log_path, "a", newline="")
     writer = csv.writer(log)
     if new_log:
-        writer.writerow(["epoch", "loss", "image", "smooth", "dice_loss", "feature", "gradicon", "val_dice", "val_tre_mm", "val_fold_frac", "sec"])
+        writer.writerow(["epoch", "loss", "image", "smooth", "dice_loss", "feature", "gradicon", "contrareg", "val_dice", "val_tre_mm", "val_fold_frac", "sec"])
 
     for epoch in range(start, args.epochs):
         t0 = time.time()
-        sums = np.zeros(6)
+        sums = np.zeros(7)
         n = 0
         mix = min(1.0, epoch / max(1, args.clip_warmup_epochs))  # 0 = all SupCon, 1 = all CLIP
         it = iter(train_loader)
@@ -193,6 +216,13 @@ def main(argv=None):
             l_smooth = smooth(ddf)
             l_dice = dice_loss(warp(ml[:, :1], ddf), fl[:, :1])
             l_icon = torch.zeros((), device=device)
+            l_cr = torch.zeros((), device=device)
+            if contrareg is not None:
+                roi_f = fl[:, :1] if args.contrareg_roi == "fixed-mask" else None
+                l_cr = contrareg(fix, warped, "fixed", "moving", roi_f)
+                if gradicon is not None:  # backward direction: CT is fixed, warped US is compared with it
+                    roi_m = ml[:, :1] if args.contrareg_roi == "fixed-mask" else None
+                    l_cr = 0.5 * (l_cr + contrareg(mov, warped_b.float(), "moving", "fixed", roi_m))
             if gradicon is not None:
                 warped_b, ddf_b = warped_b.float(), ddf_b.float()
                 l_img = 0.5 * (l_img + image_loss(mov, warped_b))
@@ -200,7 +230,7 @@ def main(argv=None):
                 l_dice = 0.5 * (l_dice + dice_loss(warp(fl[:, :1], ddf_b), ml[:, :1]))
                 l_icon = gradicon(ddf, ddf_b)
             loss = args.image_weight * l_img + args.smooth_weight * l_smooth + args.dice_weight * l_dice
-            loss = loss + args.gradicon_weight * l_icon
+            loss = loss + args.gradicon_weight * l_icon + args.contrareg_weight * l_cr
             l_feat = torch.zeros((), device=device)
             if args.model in ("clipreg", "siamese-mind"):
                 lab_m, lab_f = labels_to_index(ml), labels_to_index(fl)
@@ -218,11 +248,11 @@ def main(argv=None):
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
-            sums += np.array([loss.item(), l_img.item(), l_smooth.item(), l_dice.item(), l_feat.item(), l_icon.item()])
+            sums += np.array([loss.item(), l_img.item(), l_smooth.item(), l_dice.item(), l_feat.item(), l_icon.item(), l_cr.item()])
             n += 1
         sums /= max(n, 1)
         row = [epoch, *sums.round(5)]
-        msg = f"epoch {epoch + 1}/{args.epochs}  loss {sums[0]:.4f} (img {sums[1]:.4f} smooth {sums[2]:.4f} dice {sums[3]:.4f} feat {sums[4]:.4f} gradicon {sums[5]:.4f})"
+        msg = f"epoch {epoch + 1}/{args.epochs}  loss {sums[0]:.4f} (img {sums[1]:.4f} smooth {sums[2]:.4f} dice {sums[3]:.4f} feat {sums[4]:.4f} gradicon {sums[5]:.4f} contrareg {sums[6]:.4f})"
         if (epoch + 1) % args.val_every == 0 or epoch + 1 == args.epochs:
             v = validate(model, val_loader, device, warp)
             row += [round(v["dice"], 4), round(v["tre_mm"], 3), round(v["fold_frac"], 5)]
@@ -230,6 +260,8 @@ def main(argv=None):
             score = v["tre_mm"] if v["n_landmarks"] else -v["dice"]  # lower is better
             ck = {"model": model.state_dict(), "opt": opt.state_dict(), "image_loss": img_loss_mod.state_dict(),
                   "epoch": epoch, "args": vars(args), "val": v}
+            if contrareg is not None:
+                ck["contrareg"] = contrareg.state_dict()
             if best is None or score < best:
                 best = score
                 ck["best"] = best
